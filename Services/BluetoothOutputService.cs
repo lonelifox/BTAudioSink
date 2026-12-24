@@ -812,6 +812,7 @@ public static class BluetoothOutputService
         [PreserveSig] int GetGlobalId([MarshalAs(UnmanagedType.LPWStr)] out string id);
         [PreserveSig] int GetPartType(out int partType);
         [PreserveSig] int GetSubType(out Guid subType);
+        [PreserveSig] int GetControlInterfaceCount(out uint count);
         [PreserveSig] int GetControlInterface(uint index, out IntPtr controlInterface);
         [PreserveSig] int EnumPartsIncoming(out IPartsList? parts);
         [PreserveSig] int EnumPartsOutgoing(out IPartsList? parts);
