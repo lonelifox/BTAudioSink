@@ -31,13 +31,15 @@
     <Grid x:Name="RootLayout">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <!-- 固定的播放输出选择：不随下面的设备列表滚动 -->
+            <RowDefinition Height="Auto" />
             <!-- 中间这行吃掉剩余高度：设备多了就在这里滚动，窗口本身不动 -->
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- 底色层。开 Mica 时整层隐藏，让系统材质透上来。 -->
-        <Border x:Name="BackdropLayer" Grid.RowSpan="3"
+        <Border x:Name="BackdropLayer" Grid.RowSpan="4"
                 Background="{DynamicResource WindowBgBrush}" />
 
         <!--
@@ -69,6 +71,58 @@
                     ToolTip="{DynamicResource Ui.RefreshTip}" Click="OnRefreshClick" />
         </Grid>
 
+        <!-- 播放输出设备：所有 Active 的 Windows 渲染端点，只选输出，不管蓝牙连接 -->
+        <StackPanel Grid.Row="1" Margin="14,10,14,0">
+            <Grid Margin="0,0,0,6">
+                <TextBlock Text="{DynamicResource Ui.Section.PlaybackOutput}" FontSize="10.5" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                <TextBlock x:Name="PlaybackOutputStatus" FontSize="10" HorizontalAlignment="Right"
+                           VerticalAlignment="Center" Visibility="Collapsed"
+                           Foreground="{DynamicResource TextTertiaryBrush}" />
+            </Grid>
+
+            <ComboBox x:Name="PlaybackOutputCombo" Style="{StaticResource PlaybackOutputComboBox}"
+                      SelectionChanged="OnPlaybackOutputSelectionChanged">
+                <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <Ellipse Grid.RowSpan="2" Width="7" Height="7" VerticalAlignment="Center">
+                                <Ellipse.Style>
+                                    <Style TargetType="Ellipse">
+                                        <Setter Property="Fill" Value="{DynamicResource TextTertiaryBrush}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsCurrent}" Value="True">
+                                                <Setter Property="Fill" Value="{DynamicResource SuccessBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Ellipse.Style>
+                            </Ellipse>
+
+                            <TextBlock Grid.Column="1" Text="{Binding Name}" Margin="10,0,4,0"
+                                       FontSize="12.5" FontWeight="Medium"
+                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+
+                            <TextBlock Grid.Column="1" Grid.Row="1" Text="{Binding StatusText}"
+                                       Margin="10,2,4,0" FontSize="11"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis" />
+                        </Grid>
+                    </DataTemplate>
+                </ComboBox.ItemTemplate>
+            </ComboBox>
+        </StackPanel>
+
         <!--
             设备列表。窗口高度固定，多了就在这里滚。
 
@@ -76,7 +130,7 @@
             OverlayScrollViewer），加上外边距一共 14，和上下两处的边距对得上。
             卡片右边缘因此永远落在 370 这一条竖线上。
         -->
-        <ScrollViewer Grid.Row="1" Margin="14,10,8,4"
+        <ScrollViewer Grid.Row="2" Margin="14,10,8,4"
                       Style="{StaticResource OverlayScrollViewer}"
                       b:SmoothScrollBehavior.IsEnabled="True"
                       PanningMode="VerticalOnly"
@@ -230,7 +284,7 @@
                 </ListBox.ItemTemplate>
                 </ListBox>
 
-                <!-- ===== 输出设备：本机 → 耳机 / 音箱 ===== -->
+                <!-- ===== 蓝牙输出设备：本机去连接耳机 / 音箱（配对侧管理，不是选扬声器） ===== -->
                 <Border Margin="0,14,0,0" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0" />
 
                 <Grid Margin="0,10,0,6">
@@ -446,7 +500,7 @@
         </ScrollViewer>
 
         <!-- 底栏：日常只露最新一条日志，右边「日志」按钮用默认编辑器打开日志文件 -->
-        <Border Grid.Row="2" Margin="14,8,14,12"
+        <Border Grid.Row="3" Margin="14,8,14,12"
                 BorderBrush="{DynamicResource BorderBrush}" BorderThickness="0,1,0,0"
                 Padding="0,8,0,0">
             <Grid Height="30">

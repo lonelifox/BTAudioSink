@@ -24,6 +24,34 @@ internal static class AudioEndpointPolicy
     private static readonly Guid IidPolicyConfig = new("F8679F50-850A-41CF-9C72-430F290290C8");
 
     /// <summary>ERole：0 控制台 / 1 多媒体 / 2 通信。媒体播放看的是 eMultimedia。</summary>
+    /// <summary>
+    /// 把播放输出同时设为控制台、媒体和通信默认端点。
+    /// 只改 eMultimedia(1) 会漏掉走 eConsole(0) 的普通桌面应用；切完由调用方回读默认端点确认。
+    /// </summary>
+    public static bool SetDefaultPlaybackEndpoint(string deviceId, out string error)
+    {
+        string role0Error;
+        string role1Error;
+        bool role0 = SetDefaultEndpoint(deviceId, 0, out role0Error);
+        bool role1 = SetDefaultEndpoint(deviceId, 1, out role1Error);
+
+        // 通信角色尽力设置：部分纯媒体端点不接受通信角色，不该因此否定已经成功的播放切换。
+        bool role2 = SetDefaultEndpoint(deviceId, 2, out string role2Error);
+        if (!role2)
+        {
+            AppLog.Write(Loc.LogFormat("Log.PlaybackCommRoleFailed", role2Error));
+        }
+
+        if (role0 && role1)
+        {
+            error = string.Empty;
+            return true;
+        }
+
+        error = $"{(!role0 ? "eConsole: " + role0Error + "; " : string.Empty)}{(!role1 ? "eMultimedia: " + role1Error : string.Empty)}".TrimEnd();
+        return false;
+    }
+
     public static bool SetDefaultEndpoint(string deviceId, int role, out string error)
     {
         error = string.Empty;

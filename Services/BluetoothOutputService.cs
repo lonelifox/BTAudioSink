@@ -225,6 +225,13 @@ public static class BluetoothOutputService
     /// 端点侧读到的 <c>ContainerId</c> 与这里的 <c>System.Devices.ContainerId</c> 是同一个值，
     /// 这就是两边能对上号的原因。
     /// </summary>
+    /// <summary>供通用渲染端点分类复用的蓝牙容器集合，避免把蓝牙设备误判成 USB。</summary>
+    internal static async Task<HashSet<string>> GetBluetoothContainerIdsAsync()
+    {
+        var index = await BuildBluetoothIndexAsync().ConfigureAwait(false);
+        return new HashSet<string>(index.Keys, StringComparer.OrdinalIgnoreCase);
+    }
+
     private static async Task<Dictionary<string, BluetoothEntry>> BuildBluetoothIndexAsync()
     {
         var result = new Dictionary<string, BluetoothEntry>(StringComparer.OrdinalIgnoreCase);
@@ -413,14 +420,21 @@ public static class BluetoothOutputService
                 return false;
             }
         }
-        else
+        string? previousWakeDefault = null;
+        bool changedDefaultForWake = false;
+        try
         {
             bool started = TrySendOneShot(containerId, connect: true, out string ksError);
             if (!started)
             {
                 AppLog.Write(Loc.LogFormat("Log.OutputWakeFallback", ksError));
+                previousWakeDefault = RenderOutputService.GetDefaultRenderEndpointIdForRole(1);
                 bool policyOk = device.EndpointId.Length > 0 &&
                                 AudioEndpointPolicy.SetDefaultEndpoint(device.EndpointId, 1, out _);
+                changedDefaultForWake = policyOk &&
+                    !string.IsNullOrWhiteSpace(previousWakeDefault) &&
+                    !string.Equals(previousWakeDefault, device.EndpointId, StringComparison.OrdinalIgnoreCase);
+
                 bool radioOk = false;
                 if (!policyOk && device.Address.Length > 0)
                     radioOk = BluetoothRadioService.EnableAudioServices(device.Address, out _);
@@ -431,22 +445,35 @@ public static class BluetoothOutputService
                     return false;
                 }
             }
-        }
 
-        // 驱动是异步的，轮询到状态真的变了为止。
-        var deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline)
-        {
-            token.ThrowIfCancellationRequested();
-            var current = (await EnumerateAsync().ConfigureAwait(false)).FirstOrDefault(d =>
+            // 驱动是异步的，轮询到状态真的变了为止。
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
+            {
+                token.ThrowIfCancellationRequested();
+                var current = (await EnumerateAsync().ConfigureAwait(false)).FirstOrDefault(d =>
+                    string.Equals(d.ContainerId, containerId, StringComparison.OrdinalIgnoreCase));
+                if (current is not null && current.IsConnected == connect) return true;
+                await Task.Delay(300, token).ConfigureAwait(false);
+            }
+
+            var last = (await EnumerateAsync().ConfigureAwait(false)).FirstOrDefault(d =>
                 string.Equals(d.ContainerId, containerId, StringComparison.OrdinalIgnoreCase));
-            if (current is not null && current.IsConnected == connect) return true;
-            await Task.Delay(300, token).ConfigureAwait(false);
+            return last is not null && last.IsConnected == connect;
         }
-
-        var last = (await EnumerateAsync().ConfigureAwait(false)).FirstOrDefault(d =>
-            string.Equals(d.ContainerId, containerId, StringComparison.OrdinalIgnoreCase));
-        return last is not null && last.IsConnected == connect;
+        finally
+        {
+            // 切默认输出只是唤醒手段。蓝牙耳机连上后若仍占着默认输出，会把用户选好的 USB 音箱抢走，
+            // 所以只要这期间默认输出没被用户改成别的设备，就还原唤醒前的默认端点。
+            if (changedDefaultForWake && !string.IsNullOrWhiteSpace(previousWakeDefault))
+            {
+                string currentDefault = RenderOutputService.GetDefaultRenderEndpointIdForRole(1);
+                if (string.Equals(currentDefault, device.EndpointId, StringComparison.OrdinalIgnoreCase))
+                {
+                    AudioEndpointPolicy.SetDefaultEndpoint(previousWakeDefault, 1, out _);
+                }
+            }
+        }
     }
 
     private static bool TrySendOneShot(string containerId, bool connect, out string error)

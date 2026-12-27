@@ -26,6 +26,31 @@ public partial class PreviewWindow : Window
         DeviceList.PreviewMouseLeftButtonDown += (_, _) => SpyHits++;
 
         SetDeviceCount(3);
+        SetPlaybackOutputMock();
+    }
+
+    private void SetPlaybackOutputMock()
+    {
+        var currentType = Loc.Get("OutputType.USB");
+        PlaybackOutputCombo.ItemsSource = new List<Mock>
+        {
+            new()
+            {
+                Name = "智能音箱 Pro", IsCurrent = true,
+                StatusText = $"{Loc.Get("Ui.Playback.Current")} · {currentType}",
+            },
+            new()
+            {
+                Name = "Speakers (Realtek High Definition Audio)", IsCurrent = false,
+                StatusText = Loc.Get("OutputType.Speakers"),
+            },
+            new()
+            {
+                Name = "AirPods Pro", IsCurrent = false,
+                StatusText = Loc.Get("OutputType.Bluetooth"),
+            },
+        };
+        PlaybackOutputCombo.SelectedIndex = 0;
     }
 
     public void SetTheme(string name)
@@ -55,6 +80,7 @@ public partial class PreviewWindow : Window
 
         // 列表里的文字是从代码取的（状态、按钮），得重新造一遍设备才会跟着换。
         SetDeviceCount(_deviceCount);
+        SetPlaybackOutputMock();
         LastLogText.Text = Loc.Format("Log.WakeRetry", "大白", 45);
     }
 
@@ -523,6 +549,7 @@ public partial class PreviewWindow : Window
         public string Name { get; set; }
         public string StatusText { get; set; }
         public bool IsConnected { get; set; }
+        public bool IsCurrent { get; set; }
         public bool IsAutoReconnect { get; set; }
         public string ActionText { get; set; }
         public string AddressText { get; set; }

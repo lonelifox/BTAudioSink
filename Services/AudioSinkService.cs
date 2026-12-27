@@ -239,6 +239,10 @@ public sealed class AudioSinkService : IDisposable
             Drop(deviceId);
         }
 
+        // 首次连上蓝牙时链路还没就绪就 OpenAsync，容易出现「状态 Opened 但手机媒体流没推过来」的无声会话。
+        // 开流前最多等 3 秒让链路先建立；超时不硬拦，仍按原流程尝试（部分设备可由 OpenAsync 触发建链）。
+        await WaitLinkReadyAsync(deviceId).ConfigureAwait(false);
+
         ReportKey("Log.ConnectStart", Display(deviceId));
 
         AudioPlaybackConnection? connection;
@@ -284,9 +288,32 @@ public sealed class AudioSinkService : IDisposable
 
             if (result.Status == AudioPlaybackConnectionOpenResultStatus.Success)
             {
-                ReportKey("Log.ConnectOk", Display(deviceId), ReadState(session));
-                ConnectionChanged?.Invoke(deviceId, true, DeviceStatus.Connected, null);
-                return true;
+                // OpenAsync 返回 Success 瞬间 State 常仍是 Closed（实测毫秒级后才回调翻 Opened）。
+                // 最多等 2 秒确认真的 Opened，避免界面误报「连接失败 / 重连失败」。
+                string state = "Unknown";
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < deadline)
+                {
+                    lock (_gate)
+                    {
+                        state = session.Released ? "Released" : ReadState(session);
+                    }
+                    if (state.Equals("Opened", StringComparison.OrdinalIgnoreCase)) break;
+                    if (_disposed || state.Equals("Released", StringComparison.OrdinalIgnoreCase)) break;
+                    await Task.Delay(50).ConfigureAwait(false);
+                }
+
+                if (state.Equals("Opened", StringComparison.OrdinalIgnoreCase))
+                {
+                    ReportKey("Log.ConnectOk", Display(deviceId), state);
+                    ConnectionChanged?.Invoke(deviceId, true, DeviceStatus.Connected, null);
+                    return true;
+                }
+
+                ReportKey("Log.ConnectFailed", Display(deviceId), $"OpenAsync succeeded but State={state}");
+                Drop(deviceId);
+                ConnectionChanged?.Invoke(deviceId, false, DeviceStatus.ConnectFailed, null);
+                return false;
             }
 
             ReportKey("Log.ConnectFailed", Display(deviceId), DescribeFailure(result));
@@ -300,6 +327,32 @@ public sealed class AudioSinkService : IDisposable
             Drop(deviceId);
             ConnectionChanged?.Invoke(deviceId, false, DeviceStatus.ConnectFailed, null);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 已配对设备的经典蓝牙链路（AEP IsConnected）还没就绪时最多等 3 秒。
+    /// 查到非 NotLinked（已连上或 Unknown）立即返回；查询异常不拦截后续连接尝试。
+    /// </summary>
+    private async Task WaitLinkReadyAsync(string deviceId)
+    {
+        try
+        {
+            if (await QueryLinkAsync(deviceId).ConfigureAwait(false) != BluetoothLinkState.NotLinked)
+                return;
+
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (_disposed) return;
+                await Task.Delay(200).ConfigureAwait(false);
+                if (await QueryLinkAsync(deviceId).ConfigureAwait(false) != BluetoothLinkState.NotLinked)
+                    return;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"Link readiness wait skipped ({ex.GetType().Name}): {ex.Message}");
         }
     }
 

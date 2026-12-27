@@ -30,6 +30,17 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<OutputDeviceItem> _outputs = new();
     private bool _outputsLoading;
 
+    // 通用 Windows 播放输出选择（与上面的蓝牙耳机连接管理分开）。
+    private readonly RenderOutputService _renderOutputService = new();
+    private readonly ObservableCollection<RenderOutputItem> _playbackOutputs = new();
+    private bool _playbackOutputsLoading;
+    private bool _playbackOutputSwitching;
+    private bool _suppressPlaybackSelection;
+    private bool _playbackInitialized;
+    private bool _playbackFallback;
+    private HashSet<string> _previousPlaybackIds = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _playbackRefreshCts;
+
     /// <summary>上一条日志与时间，用于压掉短时间内完全重复的内容。</summary>
     private string? _lastLogMessage;
     private DateTime _lastLogAt;
@@ -57,6 +68,10 @@ public partial class MainWindow : Window
         DeviceList.SelectionChanged += OnDeviceSelectionChanged;
 
         OutputList.ItemsSource = _outputs;
+
+        PlaybackOutputCombo.ItemsSource = _playbackOutputs;
+        _renderOutputService.EndpointsChanged += OnRenderEndpointsChanged;
+        _renderOutputService.StartMonitoring();
 
         _audio.DeviceFound += OnDeviceFound;
         _audio.DeviceLost += OnDeviceLost;
@@ -87,6 +102,7 @@ public partial class MainWindow : Window
 
         AppendLogKey("Log.Started");
         _ = RefreshOutputsAsync();
+        _ = InitializePlaybackOutputsAsync();
 
         if (_app.MicaAutoDisabled)
         {
@@ -177,6 +193,8 @@ public partial class MainWindow : Window
     {
         foreach (var device in _devices) device.RefreshLocalizedText();
         foreach (var output in _outputs) output.RefreshLocalizedText();
+        foreach (var playback in _playbackOutputs) playback.RefreshLocalizedText();
+        UpdatePlaybackStatusText();
         UpdateOutputSection();
         UpdateBadge();
     }
@@ -528,7 +546,7 @@ public partial class MainWindow : Window
 
             // 以服务层的真实状态为准，而不是「有没有收到事件」。
             // 对象早已 Opened 时服务层会直接纠正状态、不再发事件，只等事件会永远停在「正在连接…」。
-            var opened = _audio.IsOpened(device.Id);
+            var opened = await WaitOpenedAsync(device.Id);
             device.IsConnected = opened;
             device.SetStatus(opened ? DeviceStatus.Connected
                 : ok ? DeviceStatus.Disconnected
@@ -672,6 +690,7 @@ public partial class MainWindow : Window
 
         _audio.Refresh();
         _ = RefreshOutputsAsync();
+        _ = RefreshPlaybackOutputsAsync();
         AppendLog(stale.Count > 0
             ? Loc.LogFormat("Log.Refresh", stale.Count)
             : Loc.LogText("Log.RefreshPlain"));
@@ -701,7 +720,7 @@ public partial class MainWindow : Window
             }
 
             var ok = await _audio.ConnectAsync(device.Id);
-            var opened = _audio.IsOpened(device.Id);
+            var opened = await WaitOpenedAsync(device.Id);
 
             device.IsConnected = opened;
             device.SetStatus(opened ? DeviceStatus.Connected
@@ -922,8 +941,9 @@ public partial class MainWindow : Window
         _panelOpen = true;
         _shownAt = DateTime.UtcNow;
 
-        // 每次弹出都刷一次输出设备：电量/编码是外部状态，只在打开时取最新即可。
+        // 每次弹出都刷一次输出设备：电量/编码与系统默认输出都是外部状态，打开时取最新。
         _ = RefreshOutputsAsync();
+        _ = RefreshPlaybackOutputsAsync();
 
         var (targetLeft, targetTop) = TargetPosition(out var edge);
 
@@ -1539,13 +1559,260 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         DpiChanged -= OnWindowDpiChanged;
 
+        _playbackRefreshCts?.Cancel();
+        _playbackRefreshCts?.Dispose();
+        _playbackRefreshCts = null;
+        _renderOutputService.EndpointsChanged -= OnRenderEndpointsChanged;
+        _renderOutputService.Dispose();
+
         _app.Settings.Save();
         _audio.Dispose();
     }
 
     // ---------- 状态与日志 ----------
 
-    // ---------- 输出设备（本机 → 耳机 / 音箱） ----------
+    // ---------- 播放输出选择（Windows 渲染端点） ----------
+
+    private static string PickDefaultEndpointId(string consoleId, string multimediaId) =>
+        !string.IsNullOrWhiteSpace(consoleId) ? consoleId : multimediaId;
+
+    private async Task InitializePlaybackOutputsAsync()
+    {
+        if (_shuttingDown) return;
+        try
+        {
+            var snapshot = await _renderOutputService.EnumerateActiveAsync();
+            RenderOutputService.GetDefaultRenderEndpointIds(out string consoleDefault, out string multimediaDefault);
+            string currentDefault = PickDefaultEndpointId(consoleDefault, multimediaDefault);
+            ApplyPlaybackSnapshot(snapshot, currentDefault);
+            _previousPlaybackIds = new HashSet<string>(
+                snapshot.Select(d => d.EndpointId), StringComparer.OrdinalIgnoreCase);
+            _playbackInitialized = true;
+
+            string savedId = _app.Settings.SelectedOutputEndpointId;
+            var saved = snapshot.FirstOrDefault(d =>
+                string.Equals(d.EndpointId, savedId, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrWhiteSpace(savedId) && saved is not null)
+            {
+                // 上次选择的设备仍可用：启动时恢复它，而不只是让下拉框停在它上面。
+                if (!string.Equals(currentDefault, saved.EndpointId, StringComparison.OrdinalIgnoreCase))
+                {
+                    await SwitchPlaybackOutputAsync(saved.EndpointId, saved.Name, persist: false, restored: true);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(savedId))
+            {
+                AppendLogKey("Log.PlaybackSavedMissing");
+            }
+        }
+        catch (Exception ex)
+        {
+            _playbackInitialized = true;
+            AppendLogKey("Log.OutputFail", ex.Message);
+        }
+    }
+
+    private bool _playbackRefreshAgain;
+
+    private async Task RefreshPlaybackOutputsAsync()
+    {
+        if (_playbackOutputSwitching || !_playbackInitialized || _shuttingDown) return;
+        if (_playbackOutputsLoading)
+        {
+            _playbackRefreshAgain = true;
+            return;
+        }
+
+        _playbackOutputsLoading = true;
+        _playbackRefreshAgain = false;
+        string? replugEndpointId = null;
+        string replugName = string.Empty;
+        try
+        {
+            var snapshot = await _renderOutputService.EnumerateActiveAsync();
+            RenderOutputService.GetDefaultRenderEndpointIds(out string consoleDefault, out string multimediaDefault);
+            string currentDefault = PickDefaultEndpointId(consoleDefault, multimediaDefault);
+
+            string savedId = _app.Settings.SelectedOutputEndpointId;
+            if (!string.IsNullOrWhiteSpace(savedId))
+            {
+                var returned = snapshot.FirstOrDefault(d =>
+                    string.Equals(d.EndpointId, savedId, StringComparison.OrdinalIgnoreCase));
+                // 上次选择的 USB 音箱重新插回（上一轮不在 Active 列表，这一轮回来了）：自动切回。
+                if (returned is not null && !_previousPlaybackIds.Contains(returned.EndpointId))
+                {
+                    replugEndpointId = returned.EndpointId;
+                    replugName = returned.Name;
+                }
+            }
+
+            ApplyPlaybackSnapshot(snapshot, currentDefault);
+            _previousPlaybackIds = new HashSet<string>(
+                snapshot.Select(d => d.EndpointId), StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            AppendLogKey("Log.PlaybackEnumFailed", ex.Message);
+        }
+        finally
+        {
+            _playbackOutputsLoading = false;
+        }
+
+        if (replugEndpointId is not null && !_shuttingDown)
+        {
+            await SwitchPlaybackOutputAsync(replugEndpointId, replugName, persist: false, restored: true);
+        }
+        else if (_playbackRefreshAgain && !_shuttingDown)
+        {
+            _playbackRefreshAgain = false;
+            await RefreshPlaybackOutputsAsync();
+        }
+    }
+
+    private void ApplyPlaybackSnapshot(
+        IReadOnlyList<RenderOutputService.RenderOutputDevice> snapshot, string currentDefaultId)
+    {
+        foreach (var device in snapshot)
+        {
+            var existing = _playbackOutputs.FirstOrDefault(o =>
+                string.Equals(o.EndpointId, device.EndpointId, StringComparison.OrdinalIgnoreCase));
+            var normalized = device with { IsCurrent = string.Equals(device.EndpointId, currentDefaultId, StringComparison.OrdinalIgnoreCase) };
+            if (existing is null) _playbackOutputs.Add(new RenderOutputItem(normalized));
+            else existing.Update(normalized);
+        }
+
+        for (int i = _playbackOutputs.Count - 1; i >= 0; i--)
+        {
+            bool stillThere = snapshot.Any(d =>
+                string.Equals(d.EndpointId, _playbackOutputs[i].EndpointId, StringComparison.OrdinalIgnoreCase));
+            if (!stillThere) _playbackOutputs.RemoveAt(i);
+        }
+
+        ApplyPlaybackSelection(currentDefaultId);
+
+        string savedId = _app.Settings.SelectedOutputEndpointId;
+        _playbackFallback = !string.IsNullOrWhiteSpace(savedId)
+                            && snapshot.All(d => !string.Equals(d.EndpointId, savedId, StringComparison.OrdinalIgnoreCase));
+        UpdatePlaybackStatusText();
+    }
+
+    private void ApplyPlaybackSelection(string currentDefaultId)
+    {
+        _suppressPlaybackSelection = true;
+        try
+        {
+            var selected = _playbackOutputs.FirstOrDefault(item =>
+                string.Equals(item.EndpointId, currentDefaultId, StringComparison.OrdinalIgnoreCase));
+            foreach (var item in _playbackOutputs) item.IsCurrent = ReferenceEquals(item, selected);
+            PlaybackOutputCombo.SelectedItem = selected;
+        }
+        finally
+        {
+            _suppressPlaybackSelection = false;
+        }
+    }
+
+    private void UpdatePlaybackStatusText()
+    {
+        PlaybackOutputStatus.Text = Loc.Get("Ui.Playback.Fallback");
+        PlaybackOutputStatus.Visibility = _playbackFallback ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnRenderEndpointsChanged()
+    {
+        if (_shuttingDown) return;
+        Dispatcher.BeginInvoke(new Action(SchedulePlaybackRefresh));
+    }
+
+    private void SchedulePlaybackRefresh()
+    {
+        if (_shuttingDown) return;
+        _playbackRefreshCts?.Cancel();
+        _playbackRefreshCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _playbackRefreshCts = cts;
+        _ = DebouncePlaybackRefreshAsync(cts.Token);
+    }
+
+    private async Task DebouncePlaybackRefreshAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(400, token);
+            await RefreshPlaybackOutputsAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // 新的端点事件或退出已经取消了这次刷新。
+        }
+    }
+
+    private async void OnPlaybackOutputSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressPlaybackSelection || _playbackOutputSwitching || _shuttingDown) return;
+        if (PlaybackOutputCombo.SelectedItem is not RenderOutputItem item) return;
+
+        string consoleDefault = RenderOutputService.GetDefaultRenderEndpointIdForRole(0);
+        string multimediaDefault = RenderOutputService.GetDefaultRenderEndpointIdForRole(1);
+        if (string.Equals(consoleDefault, item.EndpointId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(multimediaDefault, item.EndpointId, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        await SwitchPlaybackOutputAsync(item.EndpointId, item.Name, persist: true, restored: false);
+    }
+
+    private async Task<bool> SwitchPlaybackOutputAsync(
+        string endpointId, string displayName, bool persist, bool restored)
+    {
+        if (_playbackOutputSwitching || _shuttingDown) return false;
+
+        _playbackOutputSwitching = true;
+        PlaybackOutputCombo.IsEnabled = false;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var result = await _renderOutputService.SwitchAsync(endpointId, cts.Token);
+            if (_shuttingDown) return false;
+
+            if (result.Success)
+            {
+                if (persist)
+                {
+                    _app.Settings.SelectedOutputEndpointId = endpointId;
+                    _app.Settings.Save();
+                    _playbackFallback = false;
+                }
+
+                if (restored) AppendLogKey("Log.PlaybackRestored", displayName);
+                else AppendLogKey("Log.PlaybackSwitched", displayName);
+                return true;
+            }
+
+            AppendLogKey("Log.PlaybackSwitchFailed", displayName, result.Error);
+            return false;
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLogKey("Log.PlaybackSwitchFailed", displayName, "Timeout");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppendLogKey("Log.PlaybackSwitchFailed", displayName, ex.Message);
+            return false;
+        }
+        finally
+        {
+            _playbackOutputSwitching = false;
+            PlaybackOutputCombo.IsEnabled = !_shuttingDown;
+            if (!_shuttingDown) await RefreshPlaybackOutputsAsync();
+        }
+    }
+
+    // ---------- 蓝牙输出设备连接管理（本机 → 耳机 / 音箱） ----------
 
     /// <summary>
     /// 重新枚举输出设备。用增量合并而不是整体重建：
@@ -1639,6 +1906,7 @@ public partial class MainWindow : Window
         {
             item.IsBusy = false;
             await RefreshOutputsAsync();
+            await RefreshPlaybackOutputsAsync();
         }
     }
 

@@ -38,6 +38,11 @@ public sealed class AppSettings
     /// </summary>
     public List<string> AutoReconnectIds { get; set; } = new();
 
+    /// <summary>
+    /// 用户明确选择的播放输出端点 ID。空字符串表示跟随 Windows 当前默认输出。
+    /// </summary>
+    public string SelectedOutputEndpointId { get; set; } = string.Empty;
+
     private static string Folder => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BTAudioSink");
 
@@ -77,6 +82,7 @@ public sealed class AppSettings
     private AppSettings Normalized()
     {
         AutoReconnectIds ??= new List<string>();
+        SelectedOutputEndpointId ??= string.Empty;
         return this;
     }
 
@@ -87,6 +93,7 @@ public sealed class AppSettings
         {
             Directory.CreateDirectory(Folder);
             AutoReconnectIds ??= new List<string>();
+            SelectedOutputEndpointId ??= string.Empty;
             var json = JsonSerializer.Serialize(this, JsonOptions);
 
             // 先写临时文件再替换掉正式的。直接覆盖写的话，
